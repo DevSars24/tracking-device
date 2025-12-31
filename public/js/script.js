@@ -1,80 +1,208 @@
+// script.js
 const socket = io();
 
-// Initialize Leaflet map
-const map = L.map('map', {
-    zoomControl: true,
-    maxZoom: 19,
-    minZoom: 10
-}).setView([0, 0], 18);
-
-// Use OpenStreetMap tiles by default
-const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-    maxZoom: 19,
-    tileSize: 256
+// Initialize map with higher initial zoom for better detail
+const map = L.map('map').setView([0, 0], 2);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '© OpenStreetMap',
+    maxZoom: 19 // Allow higher zoom levels for street-level precision
 }).addTo(map);
 
-// Optional: Mapbox tiles (uncomment and add your key if needed)
-// const mapboxLayer = L.tileLayer('https://api.mapbox.com/styles/v1/mapbox/streets-v11/tiles/256/{z}/{x}/{y}?access_token=YOUR_MAPBOX_ACCESS_TOKEN', {
-//     attribution: '© <a href="https://www.mapbox.com/">Mapbox</a>',
-//     maxZoom: 22,
-//     tileSize: 256
-// });
-// mapboxLayer.addTo(map).on('error', () => {
-//     console.error('Mapbox tiles failed to load, using OpenStreetMap');
-//     map.removeLayer(mapboxLayer);
-//     osmLayer.addTo(map);
-// });
+// Add zoom control for manual zooming (enabled by default, but ensure it's visible)
+map.zoomControl.setPosition('topright');
 
-// Add error handling for tile loading
-osmLayer.on('tileerror', (error, tile) => {
-    console.error('Tile loading error:', error, tile);
-    alert('Map tiles load nahi hue. Check internet ya console mein error dekh!');
-});
+const markers = {};
+let ownId = null; // Track our own socket ID for centering
 
-// Marker to show the user's location
-let marker;
-
-// Check if geolocation is supported
-if (navigator.geolocation) {
-    navigator.geolocation.watchPosition((position) => {
-        const { latitude, longitude } = position.coords;
-
-        // Send location to the server
-        socket.emit('send-location', { latitude, longitude });
-
-        // Update map view and marker with high zoom
-        map.setView([latitude, longitude], 18);
-        if (marker) {
-            marker.setLatLng([latitude, longitude]);
-        } else {
-            marker = L.marker([latitude, longitude])
-                .addTo(map)
-                .bindPopup('Tera ghar, bhai! 🌞')
-                .openPopup();
-        }
-    }, (error) => {
-        console.error('Geolocation error:', error);
-        alert('Location fetch nahi hua. Location access allow kar!');
-    }, {
-        enableHighAccuracy: true,
-        timeout: 5000,
-        maximumAge: 0
-    });
-} else {
-    alert('Tera browser geolocation support nahi karta!');
+// Function to handle successful location and update status
+function handleLocation(lat, lng, accuracy = null) {
+    console.log(`Sending precise location: ${lat}, ${lng} (accuracy: ${accuracy ? accuracy.toFixed(0) + 'm' : 'N/A'})`);
+    socket.emit('send-location', { latitude: lat, longitude: lng });
+    
+    // Update GPS status badge
+    const statusBadge = document.getElementById('gps-status');
+    if (statusBadge) {
+        statusBadge.textContent = accuracy ? `GPS Active (${accuracy.toFixed(0)}m)` : 'Location Active';
+        statusBadge.style.background = 'rgba(34, 197, 94, 0.1)';
+        statusBadge.style.borderColor = '#22c55e';
+        statusBadge.style.color = '#22c55e';
+    }
 }
 
-// Receive location updates from other users
+// Function to update map view with smooth animation
+function updateMapView(lat, lng, zoom = 18) {
+    map.setView([lat, lng], zoom, { animate: true, duration: 1 });
+}
+
+// Error handling with retries for precision
+let retryCount = 0;
+const maxRetries = 3;
+
+function attemptGeolocation(useHighAccuracy = true) {
+    const options = {
+        enableHighAccuracy: useHighAccuracy, // High accuracy for GPS precision (true for mobile/exact; fallback to false)
+        timeout: 30000, // 30s timeout to allow GPS fix
+        maximumAge: 5000 // Use recent positions if <5s old for smoother updates
+    };
+
+    navigator.geolocation.getCurrentPosition( // Use getCurrentPosition first for initial precise fix
+        (position) => {
+            const { latitude, longitude, accuracy } = position.coords;
+            handleLocation(latitude, longitude, accuracy);
+            updateMapView(latitude, longitude, 18); // Zoom to street level (18) for precision
+            retryCount = 0; // Reset retries on success
+        },
+        (error) => {
+            console.error("Geolocation attempt failed:", error.message, `Code: ${error.code}`);
+            handleGeolocationError(error, useHighAccuracy);
+        },
+        options
+    );
+}
+
+function handleGeolocationError(error, wasHighAccuracy) {
+    const statusBadge = document.getElementById('gps-status');
+    switch (error.code) {
+        case error.PERMISSION_DENIED:
+            if (statusBadge) {
+                statusBadge.textContent = 'Location Access Denied';
+                statusBadge.style.background = 'rgba(239, 68, 68, 0.1)';
+                statusBadge.style.borderColor = '#ef4444';
+                statusBadge.style.color = '#ef4444';
+            }
+            alert("Please enable location permissions in your browser/device settings for precise tracking.");
+            break;
+        case error.POSITION_UNAVAILABLE:
+            if (statusBadge) statusBadge.textContent = 'GPS Unavailable';
+            alert("GPS signal unavailable. Ensure you're outdoors or enable GPS.");
+            break;
+        case error.TIMEOUT:
+            retryCount++;
+            if (statusBadge) statusBadge.textContent = `GPS Timeout (Retry ${retryCount}/${maxRetries})`;
+            if (retryCount < maxRetries) {
+                console.log(`Retrying geolocation (attempt ${retryCount + 1}) with ${wasHighAccuracy ? 'lower' : 'high'} accuracy...`);
+                // Toggle accuracy on retry: high -> low, then fallback
+                setTimeout(() => attemptGeolocation(!wasHighAccuracy), 2000);
+            } else {
+                // Final fallback: IP geolocation (city-level, ~1-10km accuracy)
+                console.log("All retries failed. Falling back to IP location.");
+                fetch('https://ipapi.co/json/')
+                    .then(res => {
+                        if (!res.ok) throw new Error('IP API failed');
+                        return res.json();
+                    })
+                    .then(data => {
+                        if (data.latitude && data.longitude) {
+                            console.log("IP Fallback Location:", data.latitude, data.longitude, `(City: ${data.city})`);
+                            handleLocation(data.latitude, data.longitude);
+                            updateMapView(data.latitude, data.longitude, 13); // Lower zoom for IP (city level)
+                            if (statusBadge) {
+                                statusBadge.textContent = 'IP Location (Less Precise)';
+                                statusBadge.style.background = 'rgba(251, 191, 36, 0.1)';
+                                statusBadge.style.borderColor = '#fbbf24';
+                                statusBadge.style.color = '#fbbf24';
+                            }
+                        } else {
+                            alert("Could not determine location via IP. Check your internet.");
+                        }
+                    })
+                    .catch(err => {
+                        console.error("IP fallback error:", err);
+                        alert("Location services failed. For precise tracking, use a mobile device with GPS outdoors.");
+                    });
+            }
+            break;
+        default:
+            alert(`Unknown error: ${error.message}`);
+    }
+}
+
+// Start with high accuracy attempt
+if (navigator.geolocation) {
+    // Initial precise position
+    attemptGeolocation(true);
+    
+    // Continuous watch for real-time updates (every ~5-10s)
+    navigator.geolocation.watchPosition(
+        (position) => {
+            const { latitude, longitude, accuracy } = position.coords;
+            handleLocation(latitude, longitude, accuracy);
+            // Only recenter if it's a significant move (>50m) to avoid jitter
+            const currentCenter = map.getCenter();
+            const distance = map.distance([currentCenter.lat, currentCenter.lng], [latitude, longitude]);
+            if (distance > 50) {
+                updateMapView(latitude, longitude);
+            }
+        },
+        (error) => {
+            console.error("Watch position error:", error.message);
+            handleGeolocationError(error, true);
+        },
+        {
+            enableHighAccuracy: true,
+            timeout: 20000,
+            maximumAge: 10000
+        }
+    );
+} else {
+    alert("Geolocation not supported. Use a modern browser/device.");
+    // Fallback to IP immediately
+    fetch('https://ipapi.co/json/').then(res => res.json()).then(data => {
+        handleLocation(data.latitude, data.longitude);
+        updateMapView(data.latitude, data.longitude, 13);
+    });
+}
+
+// Socket events
+socket.on('connect', () => {
+    ownId = socket.id;
+    console.log("Connected:", ownId);
+});
+
 socket.on('receive-location', (data) => {
-    const { latitude, longitude } = data;
-    map.setView([latitude, longitude], 18);
-    if (marker) {
-        marker.setLatLng([latitude, longitude]);
+    const { id, latitude, longitude } = data;
+    
+    if (markers[id]) {
+        markers[id].setLatLng([latitude, longitude]);
     } else {
-        marker = L.marker([latitude, longitude])
-            .addTo(map)
-            .bindPopup('Location update received!')
-            .openPopup();
+        markers[id] = L.marker([latitude, longitude], {
+            icon: L.icon({
+                iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-blue.png', // Blue marker for others
+                shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
+                iconSize: [25, 41],
+                iconAnchor: [12, 41],
+                popupAnchor: [1, -34],
+                shadowSize: [41, 41]
+            })
+        }).addTo(map);
+        // Popup with ID and accuracy if available (but data doesn't have it yet)
+        markers[id].bindPopup(`Device: ${id.substring(0, 8)}...`).openPopup();
+    }
+
+    // Center/zoom on our own location for precise view
+    if (id === ownId) {
+        updateMapView(latitude, longitude, 18);
+        // Make our marker green
+        if (markers[id]) {
+            markers[id].setIcon(L.icon({
+                iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
+                shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
+                iconSize: [25, 41],
+                iconAnchor: [12, 41],
+                popupAnchor: [1, -34],
+                shadowSize: [41, 41]
+            }));
+        }
     }
 });
+
+socket.on('user-disconnected', (id) => {
+    if (markers[id]) {
+        map.removeLayer(markers[id]);
+        delete markers[id];
+    }
+});
+
+// Initial status
+const statusBadge = document.getElementById('gps-status');
+if (statusBadge) statusBadge.textContent = 'Initializing GPS...';
