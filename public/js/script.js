@@ -14,6 +14,43 @@ map.zoomControl.setPosition('topright');
 const markers = {};
 let ownId = null; // Track our own socket ID for centering
 
+// Add "Locate Me" button for manual recentering
+const locateControl = L.control({ position: 'topleft' });
+locateControl.onAdd = function () {
+    const div = L.DomUtil.create('div', 'leaflet-control-locate leaflet-bar leaflet-control');
+    div.innerHTML = '📍';
+    div.style.background = 'rgba(15, 23, 42, 0.8)';
+    div.style.color = '#38bdf8';
+    div.style.padding = '8px';
+    div.style.cursor = 'pointer';
+    div.style.borderRadius = '4px';
+    div.style.fontSize = '16px';
+    div.style.boxShadow = '0 2px 10px rgba(0,0,0,0.3)';
+    div.style.transition = 'background 0.2s';
+    div.onmouseover = () => { div.style.background = 'rgba(56, 189, 248, 0.2)'; };
+    div.onmouseout = () => { div.style.background = 'rgba(15, 23, 42, 0.8)'; };
+    div.onclick = () => {
+        if (navigator.geolocation) {
+            navigator.geolocation.getCurrentPosition(
+                (position) => {
+                    const { latitude, longitude } = position.coords;
+                    updateMapView(latitude, longitude, 16); // Zoom to neighborhood level
+                },
+                (error) => {
+                    console.error('Locate error:', error);
+                    alert('Could not locate: ' + error.message + '. Ensure GPS is enabled.');
+                },
+                { enableHighAccuracy: true, timeout: 10000 }
+            );
+        } else {
+            alert('Geolocation not supported.');
+        }
+    };
+    L.DomEvent.disableClickPropagation(div); // Prevent map panning on click
+    return div;
+};
+locateControl.addTo(map);
+
 // Function to handle successful location and update status
 function handleLocation(lat, lng, accuracy = null) {
     console.log(`Sending precise location: ${lat}, ${lng} (accuracy: ${accuracy ? accuracy.toFixed(0) + 'm' : 'N/A'})`);
@@ -29,9 +66,13 @@ function handleLocation(lat, lng, accuracy = null) {
     }
 }
 
-// Function to update map view with smooth animation
-function updateMapView(lat, lng, zoom = 18) {
-    map.setView([lat, lng], zoom, { animate: true, duration: 1 });
+// Function to update map view with smooth animation (but non-blocking)
+function updateMapView(lat, lng, zoom = 16) { // Default to 16 (neighborhood view)
+    map.setView([lat, lng], zoom, { 
+        animate: true, 
+        duration: 0.5, // Shorter animation to reduce lag feel
+        easeLinearity: 0.25 
+    });
 }
 
 // Error handling with retries for precision
@@ -49,7 +90,7 @@ function attemptGeolocation(useHighAccuracy = true) {
         (position) => {
             const { latitude, longitude, accuracy } = position.coords;
             handleLocation(latitude, longitude, accuracy);
-            updateMapView(latitude, longitude, 18); // Zoom to street level (18) for precision
+            updateMapView(latitude, longitude, 16); // Neighborhood zoom for better overview
             retryCount = 0; // Reset retries on success
         },
         (error) => {
@@ -95,7 +136,7 @@ function handleGeolocationError(error, wasHighAccuracy) {
                         if (data.latitude && data.longitude) {
                             console.log("IP Fallback Location:", data.latitude, data.longitude, `(City: ${data.city})`);
                             handleLocation(data.latitude, data.longitude);
-                            updateMapView(data.latitude, data.longitude, 13); // Lower zoom for IP (city level)
+                            updateMapView(data.latitude, data.longitude, 12); // City-level zoom for IP
                             if (statusBadge) {
                                 statusBadge.textContent = 'IP Location (Less Precise)';
                                 statusBadge.style.background = 'rgba(251, 191, 36, 0.1)';
@@ -127,11 +168,11 @@ if (navigator.geolocation) {
         (position) => {
             const { latitude, longitude, accuracy } = position.coords;
             handleLocation(latitude, longitude, accuracy);
-            // Only recenter if it's a significant move (>50m) to avoid jitter
+            // Only recenter if it's a significant move (>100m) to avoid jitter and over-frequent updates
             const currentCenter = map.getCenter();
             const distance = map.distance([currentCenter.lat, currentCenter.lng], [latitude, longitude]);
-            if (distance > 50) {
-                updateMapView(latitude, longitude);
+            if (distance > 100) {
+                updateMapView(latitude, longitude, 16);
             }
         },
         (error) => {
@@ -149,7 +190,7 @@ if (navigator.geolocation) {
     // Fallback to IP immediately
     fetch('https://ipapi.co/json/').then(res => res.json()).then(data => {
         handleLocation(data.latitude, data.longitude);
-        updateMapView(data.latitude, data.longitude, 13);
+        updateMapView(data.latitude, data.longitude, 12);
     });
 }
 
@@ -167,7 +208,9 @@ socket.on('receive-location', (data) => {
     } else {
         markers[id] = L.marker([latitude, longitude], {
             icon: L.icon({
-                iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-blue.png', // Blue marker for others
+                iconUrl: id === ownId ? 
+                    'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png' : // Green for self
+                    'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-blue.png', // Blue for others
                 shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
                 iconSize: [25, 41],
                 iconAnchor: [12, 41],
@@ -175,25 +218,13 @@ socket.on('receive-location', (data) => {
                 shadowSize: [41, 41]
             })
         }).addTo(map);
-        // Popup with ID and accuracy if available (but data doesn't have it yet)
+        // Popup with ID
         markers[id].bindPopup(`Device: ${id.substring(0, 8)}...`).openPopup();
     }
 
-    // Center/zoom on our own location for precise view
-    if (id === ownId) {
-        updateMapView(latitude, longitude, 18);
-        // Make our marker green
-        if (markers[id]) {
-            markers[id].setIcon(L.icon({
-                iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
-                shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
-                iconSize: [25, 41],
-                iconAnchor: [12, 41],
-                popupAnchor: [1, -34],
-                shadowSize: [41, 41]
-            }));
-        }
-    }
+    // NO auto-setView here to avoid forcing zoom/center on every update
+    // Rely on local watchPosition for own location management
+    // User can use "Locate Me" button or manual zoom/pan to see neighbors
 });
 
 socket.on('user-disconnected', (id) => {
